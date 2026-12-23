@@ -1,14 +1,53 @@
 #!/bin/bash
 
 # --- 1. DYNAMIC CONFIGURATION LAYER ---
-# Dynamically locate the first configured UPS on this machine
-LOCAL_UPS=$(upsc -l 2>/dev/null | head -n 1)
+LOCAL_UPS=""
+USED_CACHE=0
+UPS_CACHE=""
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    UPS_CACHE="$XDG_RUNTIME_DIR/chups.ups"
+fi
+
+# Refresh the first configured UPS on this machine via upsc -l
+refresh_local_ups() {
+    local ups_out
+    ups_out=$(upsc -l 2>/dev/null)
+    LOCAL_UPS="${ups_out%%$'\n'*}"
+    USED_CACHE=0
+
+    if [ -n "$UPS_CACHE" ]; then
+        if [ -n "$LOCAL_UPS" ]; then
+            printf '%s\n' "$LOCAL_UPS" > "$UPS_CACHE" 2>/dev/null || true
+        else
+            rm -f "$UPS_CACHE" 2>/dev/null || true
+        fi
+    fi
+
+    [ -n "$LOCAL_UPS" ]
+}
+
+# Lazily load the UPS name from runtime cache when available, falling back to upsc -l
+load_local_ups() {
+    if [ -n "$LOCAL_UPS" ]; then
+        return 0
+    fi
+
+    if [ -n "$UPS_CACHE" ] && [ -r "$UPS_CACHE" ]; then
+        IFS= read -r LOCAL_UPS < "$UPS_CACHE" 2>/dev/null || true
+        if [ -n "$LOCAL_UPS" ]; then
+            USED_CACHE=1
+            return 0
+        fi
+    fi
+
+    refresh_local_ups
+}
 
 # Function to safely reset services regardless of init system
 restart_nut() {
     echo "[CHUPS] Initiating manual NUT driver stack reset..."
 
-    if [ -z "$LOCAL_UPS" ]; then
+    if ! load_local_ups; then
         echo "  → WARNING: No local UPS defined in configurations yet."
     fi
 
@@ -38,11 +77,12 @@ restart_nut() {
         exit 1
     fi
 
-    echo -e "[CHUPS] Driver stack reset sequence completed!\n"
+    printf '[CHUPS] Driver stack reset sequence completed!\n\n'
     sleep 1
+    refresh_local_ups >/dev/null 2>&1 || true
 }
 
-# Function to safely query raw output from upsc
+# Function to safely query raw output from upsc (uses single-var GET VAR, avoiding slow LIST dumps)
 get_ups_var() {
     if [ -z "$LOCAL_UPS" ]; then
         return 1
@@ -50,27 +90,78 @@ get_ups_var() {
     upsc "$LOCAL_UPS" "$1" 2>/dev/null
 }
 
-# Function to safely query battery charge line
-get_charge_line() {
-    if [ -z "$LOCAL_UPS" ]; then
+# Query a key variable and refresh the cached UPS name once if the query fails
+fetch_primary_var() {
+    local var="$1"
+    local val=""
+
+    if ! load_local_ups; then
+        UPS_VAL=""
         return 1
     fi
-    upsc "$LOCAL_UPS" 2>/dev/null | grep battery.charge
+
+    val=$(get_ups_var "$var")
+    if [ -n "$val" ]; then
+        UPS_VAL="$val"
+        return 0
+    fi
+
+    if [ "$USED_CACHE" -eq 1 ]; then
+        local old_ups="$LOCAL_UPS"
+        if refresh_local_ups && [ "$LOCAL_UPS" != "$old_ups" ]; then
+            val=$(get_ups_var "$var")
+            if [ -n "$val" ]; then
+                UPS_VAL="$val"
+                return 0
+            fi
+        fi
+    fi
+
+    UPS_VAL=""
+    return 1
+}
+
+# Helper function to format raw seconds into FORMATTED_TIME without spawning a subshell
+format_seconds() {
+    local total_sec=$1
+    local hours=$((total_sec / 3600))
+    local mins=$(((total_sec % 3600) / 60))
+    local secs=$((total_sec % 60))
+
+    if [ "$hours" -gt 0 ]; then
+        FORMATTED_TIME="${hours}h ${mins}m"
+    elif [ "$mins" -gt 0 ]; then
+        FORMATTED_TIME="${mins}m ${secs}s"
+    else
+        FORMATTED_TIME="${secs}s"
+    fi
 }
 
 # Print hardware Manufacturer & Model
 print_name_model() {
-    if [ -z "$LOCAL_UPS" ]; then
+    if ! load_local_ups; then
         echo "UPS Name/Model: [Error connecting to NUT daemon or device missing]"
         exit 1
     fi
 
+    local MFR MODEL
     MFR=$(get_ups_var "device.mfr")
     MODEL=$(get_ups_var "device.model")
-    
+
     # Fallback checks if specific key naming varies in driver output
     [ -z "$MFR" ] && MFR=$(get_ups_var "ups.mfr")
     [ -z "$MODEL" ] && MODEL=$(get_ups_var "ups.model")
+
+    # If the cached UPS name may be stale, re-discover once and retry
+    if [ -z "$MFR" ] && [ -z "$MODEL" ] && [ "$USED_CACHE" -eq 1 ]; then
+        local old_ups="$LOCAL_UPS"
+        if refresh_local_ups && [ "$LOCAL_UPS" != "$old_ups" ]; then
+            MFR=$(get_ups_var "device.mfr")
+            MODEL=$(get_ups_var "device.model")
+            [ -z "$MFR" ] && MFR=$(get_ups_var "ups.mfr")
+            [ -z "$MODEL" ] && MODEL=$(get_ups_var "ups.model")
+        fi
+    fi
 
     if [ -n "$MFR" ] || [ -n "$MODEL" ]; then
         echo "UPS Hardware: ${MFR:-Generic} ${MODEL:-UPS}"
@@ -83,43 +174,29 @@ print_name_model() {
 
 # Print power state and runtime / charge timing details
 print_status() {
-    if [ -z "$LOCAL_UPS" ]; then
-        echo "UPS Status: [Error connecting to NUT daemon or device missing]"
+    if ! fetch_primary_var "ups.status"; then
+        if [ -z "$LOCAL_UPS" ]; then
+            echo "UPS Status: [Error connecting to NUT daemon or device missing]"
+        else
+            echo "UPS Status: Unknown"
+        fi
         exit 1
     fi
 
-    STATUS=$(get_ups_var "ups.status")
+    local STATUS="$UPS_VAL"
+    local RUNTIME CHARGE CHRG_TIME RUN_STR READABLE_TIME READABLE_USABLE USABLE_SEC MISSING_PCT EST_SECONDS
     RUNTIME=$(get_ups_var "battery.runtime")
     CHARGE=$(get_ups_var "battery.charge")
-
-    if [ -z "$STATUS" ]; then
-        echo "UPS Status: Unknown"
-        exit 1
-    fi
-
-    # Helper function to convert raw seconds to human readable (e.g. 1h 15m or 42m 10s)
-    format_seconds() {
-        local total_sec=$1
-        local hours=$((total_sec / 3600))
-        local mins=$(((total_sec % 3600) / 60))
-        local secs=$((total_sec % 60))
-
-        if [ "$hours" -gt 0 ]; then
-            echo "${hours}h ${mins}m"
-        elif [ "$mins" -gt 0 ]; then
-            echo "${mins}m ${secs}s"
-        else
-            echo "${secs}s"
-        fi
-    }
 
     case "$STATUS" in
         *OB*) # On Battery mode
             if [ -n "$RUNTIME" ]; then
-                READABLE_TIME=$(format_seconds "$RUNTIME")
+                format_seconds "$RUNTIME"
+                READABLE_TIME="$FORMATTED_TIME"
                 # Calculate usable time accounting for standard 20% low battery threshold
                 USABLE_SEC=$(( RUNTIME * 80 / 100 ))
-                READABLE_USABLE=$(format_seconds "$USABLE_SEC")
+                format_seconds "$USABLE_SEC"
+                READABLE_USABLE="$FORMATTED_TIME"
                 echo "Status: On Battery (Discharging) | Est. Remaining: ${READABLE_TIME} (~${READABLE_USABLE} until shutdown)"
             else
                 echo "Status: On Battery (Discharging) | Runtime calculation unavailable"
@@ -129,9 +206,11 @@ print_status() {
             # Format runtime string if available from UPS
             RUN_STR=""
             if [ -n "$RUNTIME" ]; then
-                READABLE_TIME=$(format_seconds "$RUNTIME")
+                format_seconds "$RUNTIME"
+                READABLE_TIME="$FORMATTED_TIME"
                 USABLE_SEC=$(( RUNTIME * 80 / 100 ))
-                READABLE_USABLE=$(format_seconds "$USABLE_SEC")
+                format_seconds "$USABLE_SEC"
+                READABLE_USABLE="$FORMATTED_TIME"
                 RUN_STR=" | Est. Full Runtime: ${READABLE_TIME} (~${READABLE_USABLE} until shutdown)"
             fi
 
@@ -140,14 +219,15 @@ print_status() {
             else
                 # 1. Check for explicit charge time driver key if exposed natively
                 CHRG_TIME=$(get_ups_var "battery.chargetime")
-                
+
                 if [ -n "$CHRG_TIME" ] && [ "$CHRG_TIME" -gt 0 ]; then
-                    READABLE_TIME=$(format_seconds "$CHRG_TIME")
+                    format_seconds "$CHRG_TIME"
+                    READABLE_TIME="$FORMATTED_TIME"
                     echo "Status: Online (Charging: ${CHARGE:-?}% )${RUN_STR} | Est. Time to 100%: ${READABLE_TIME}"
                 elif [ -n "$CHARGE" ]; then
                     # Fallback: Non-linear calculation based on a ~12-hour full recharge curve
                     MISSING_PCT=$((100 - CHARGE))
-                    
+
                     if [ "$CHARGE" -ge 99 ]; then
                         # The final 1% trickle saturation stage takes ~1 hour (3600 seconds)
                         EST_SECONDS=3600
@@ -155,8 +235,9 @@ print_status() {
                         # Bulk stage scaling (~396 seconds per 1% for the remaining 99%)
                         EST_SECONDS=$(( (MISSING_PCT - 1) * 396 + 3600 ))
                     fi
-                    
-                    READABLE_TIME=$(format_seconds "$EST_SECONDS")
+
+                    format_seconds "$EST_SECONDS"
+                    READABLE_TIME="$FORMATTED_TIME"
                     echo "Status: Online (Charging: ${CHARGE}% )${RUN_STR} | Est. Time to 100%: ~${READABLE_TIME}"
                 else
                     echo "Status: Online (Charging)${RUN_STR}"
@@ -172,10 +253,8 @@ print_status() {
 
 # Standard single-run output for Konsole/Terminal
 print_once() {
-    CHARGE_LINE=$(get_charge_line)
-    if [ ! -z "$CHARGE_LINE" ]; then
-        CHARGE_VAL=$(echo "$CHARGE_LINE" | awk '{print $2}')
-        echo "UPS [${LOCAL_UPS}] Charge: ${CHARGE_VAL}%"
+    if fetch_primary_var "battery.charge"; then
+        echo "UPS [${LOCAL_UPS}] Charge: ${UPS_VAL}%"
         exit 0
     else
         echo "UPS Status: [Error connecting to NUT daemon or device missing]"
@@ -185,10 +264,10 @@ print_once() {
 
 # Compact output with emojis optimized for desktop widgets/panels
 print_emoji() {
-    CHARGE_LINE=$(get_charge_line)
-    if [ ! -z "$CHARGE_LINE" ]; then
-        CHARGE_VAL=$(echo "$CHARGE_LINE" | awk '{print $2}')
-        
+    if fetch_primary_var "battery.charge"; then
+        local CHARGE_VAL="$UPS_VAL"
+        local ICON
+
         # Pick an emoji based on charge thresholds
         if [ "$CHARGE_VAL" -ge 75 ]; then
             ICON="🔋"  # Full / Good
@@ -209,32 +288,27 @@ print_emoji() {
 # Function to kick off the fullscreen continuous monitor mode
 run_continuous_dashboard() {
     # Ensure a UPS actually exists before spinning up the UI loop
-    if [ -z "$LOCAL_UPS" ]; then
+    if ! load_local_ups; then
         echo "Error: No local UPS found via 'upsc -l' to monitor continuously."
         exit 1
     fi
 
     cleanup() {
-        # Force cursor restoration and buffer removal directly to the terminal screen
-        tput rmcup > /dev/tty
-        tput cnorm > /dev/tty
+        # Force cursor restoration and alternate buffer removal directly to the terminal screen
+        printf '\033[?1049l\033[?25h' > /dev/tty
 
-        if [ ! -z "$LAST_CHARGE" ]; then
-            echo "UPS Monitor Closed. Last State -> $LAST_CHARGE" > /dev/tty
+        if [ -n "$LAST_CHARGE" ]; then
+            echo "UPS Monitor Closed. Last State -> battery.charge: $LAST_CHARGE" > /dev/tty
         else
             echo "UPS Monitor Closed." > /dev/tty
         fi
         exit 0
     }
 
-    trap cleanup SIGINT
+    trap cleanup INT TERM
 
-    # Switch to alternate fullscreen buffer and hide cursor
-    tput smcup
-    tput civis
-
-    # Draw the frame exactly once
-    clear
+    # Switch to alternate fullscreen buffer, hide cursor, clear screen, and draw frame once
+    printf '\033[?1049h\033[?25l\033[2J\033[H'
     echo "====================================="
     echo "   UPS Battery Monitor               "
     echo "   Device Targeted: $LOCAL_UPS       "
@@ -243,19 +317,17 @@ run_continuous_dashboard() {
     echo ""
 
     LAST_CHARGE=""
+    local NEW_CHARGE
 
     while true; do
-        # Fetch data using the dynamically set device name
-        NEW_CHARGE=$(get_charge_line)
+        # Fetch battery.charge directly instead of dumping all UPS variables
+        NEW_CHARGE=$(get_ups_var "battery.charge")
 
-        tput cup 5 0
-        tput el
-
-        if [ ! -z "$NEW_CHARGE" ]; then
+        if [ -n "$NEW_CHARGE" ]; then
             LAST_CHARGE="$NEW_CHARGE"
-            echo "  Current Status:  $NEW_CHARGE"
+            printf '\033[6;1H\033[K  Current Status:  battery.charge: %s\n' "$NEW_CHARGE"
         else
-            echo "  Current Status:  [Error connecting to NUT daemon]"
+            printf '\033[6;1H\033[K  Current Status:  [Error connecting to NUT daemon]\n'
         fi
 
         sleep 1
@@ -290,7 +362,7 @@ case "$1" in
         echo "  -c, --continuous    Launch the fullscreen btop-style monitoring dashboard"
         echo "  -h, --help          Show this help message"
         echo ""
-        echo "Note: Running 'chups' without options prints the detailed status once and exits."
+        echo "Note: Running 'chups' without options prints the battery charge once and exits."
         exit 0
         ;;
     "")

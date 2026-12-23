@@ -19,11 +19,13 @@ A lightweight, platform-agnostic Bash utility wrapper for Network UPS Tools (`up
 1. Download the script directly into your local execution path:
    ```bash
    curl -sSL https://raw.githubusercontent.com/Aliamus4Hobby/chups/main/chups -o ~/.local/bin/chups
+   ```
 
 2. Make the script executable:
 
     ```bash
     chmod +x ~/.local/bin/chups
+    ```
 
 ## Usage: 
 
@@ -31,20 +33,19 @@ chups [OPTIONS]
 
 Options:
 
+  -n, --name          Print manufacturer and model details
+
+  -s, --status        Print detailed power status and estimated battery runtime/charge time
+
+  -e, --emoji         Print the current state of charge with an emoji ("🔋" for full / good enough, "🪫" for low battery, "⚠️" for critical)
+
   -r, --restart       Force-restart the NUT driver stack based on local system layout
-  
+
   -c, --continuous    Launch the fullscreen btop-style monitoring dashboard
-  
-  -h, --help          Show this help message 
 
-  -N, --name		  Show make and model.
+  -h, --help          Show this help message
 
-  -S, --status		  Print UPS status and time estimates, (time till depletion, or full).
-
-  -e, --emoji         Print the corrent state of charge with an emoji ("🔋" for full / good enough, "🪫" for low battery, "⚠️" for critical.
-  
-
-Note: Running 'chups' without options prints the charge once and exits.
+Note: Running 'chups' without options prints the battery charge once and exits.
 
 Examples
 
